@@ -1,14 +1,21 @@
 
 const X_HOSTS = new Set([
-  'x.com', 'www.x.com',
-  'twitter.com', 'www.twitter.com',
-  'mobile.twitter.com', 'm.twitter.com'
+  'x.com',
+  'www.x.com',
+  'twitter.com',
+  'www.twitter.com',
+  'mobile.twitter.com',
+  'm.twitter.com'
 ]);
 
 const MEDIA_HOSTS = new Set([
   'video.twimg.com',
   'pbs.twimg.com'
 ]);
+
+// 明確識別本下載器，避免 FxTwitter 將 Worker 請求視為未知客戶端。
+const APP_USER_AGENT =
+  'XMediaDownloader/1.0 (+https://github.com/tocrod002-cloud/twitter-downloader)';
 
 const wait = ms =>
   new Promise(resolve => setTimeout(resolve, ms));
@@ -52,19 +59,19 @@ function parsePostLink(raw) {
     );
   }
 
-  const m = url.pathname.match(
+  const match = url.pathname.match(
     /^\/([^/]+)\/(?:status|statuses)\/(\d+)(?:\/|$)/
   );
 
-  if (!m) {
+  if (!match) {
     throw new Error(
       '找不到帖子 ID，請複製完整帖子連結'
     );
   }
 
   return {
-    handle: m[1],
-    id: m[2],
+    handle: match[1],
+    id: match[2],
     url: url.toString()
   };
 }
@@ -77,110 +84,207 @@ function number(value) {
     : 0;
 }
 
-function mediaUrl(raw, host) {
+function mediaUrl(raw, expectedHost = '') {
   try {
-    const u = new URL(raw);
+    const url = new URL(raw);
 
     return (
-      u.protocol === 'https:' &&
-      u.hostname === host
-    ) ? u : null;
+      url.protocol === 'https:' &&
+      MEDIA_HOSTS.has(url.hostname) &&
+      (!expectedHost || url.hostname === expectedHost)
+    ) ? url : null;
   } catch {
     return null;
   }
 }
 
 function originalPhoto(raw) {
-  const u = mediaUrl(raw, 'pbs.twimg.com');
+  const url = mediaUrl(raw, 'pbs.twimg.com');
 
-  if (!u) return null;
+  if (!url) return null;
 
-  u.searchParams.set('name', 'orig');
+  url.searchParams.set('name', 'orig');
 
-  return u.toString();
+  return url.toString();
 }
 
-function photoFormat(raw, proposed) {
-  const fmt = String(proposed || '').toLowerCase();
+function photoFormat(raw, proposed = '') {
+  const allowed = [
+    'jpg',
+    'jpeg',
+    'png',
+    'webp'
+  ];
 
-  if (['jpg', 'jpeg', 'png', 'webp'].includes(fmt)) {
-    return fmt === 'jpeg' ? 'jpg' : fmt;
+  const supplied = String(
+    proposed || ''
+  ).toLowerCase();
+
+  if (allowed.includes(supplied)) {
+    return supplied === 'jpeg'
+      ? 'jpg'
+      : supplied;
   }
 
   try {
-    const u = new URL(raw);
+    const url = new URL(raw);
 
-    const queryFmt = (
-      u.searchParams.get('format') || ''
+    const queryFormat = String(
+      url.searchParams.get('format') || ''
     ).toLowerCase();
 
-    if (
-      ['jpg', 'jpeg', 'png', 'webp'].includes(queryFmt)
-    ) {
-      return queryFmt === 'jpeg'
+    if (allowed.includes(queryFormat)) {
+      return queryFormat === 'jpeg'
         ? 'jpg'
-        : queryFmt;
+        : queryFormat;
     }
 
-    const pathFmt = u.pathname.match(
+    const pathFormat = url.pathname.match(
       /\.(jpg|jpeg|png|webp)$/i
     )?.[1]?.toLowerCase();
 
-    return pathFmt === 'jpeg'
+    return pathFormat === 'jpeg'
       ? 'jpg'
-      : (pathFmt || 'jpg');
+      : (pathFormat || 'jpg');
+
   } catch {
     return 'jpg';
   }
 }
 
+function inferDimensions(variant) {
+  let width = number(variant?.width);
+  let height = number(variant?.height);
+
+  if (!width || !height) {
+    try {
+      const url = new URL(
+        variant?.url || ''
+      );
+
+      const match = url.pathname.match(
+        /\/(\d{2,5})x(\d{2,5})(?:\/|$)/i
+      );
+
+      if (match) {
+        width = Number(match[1]);
+        height = Number(match[2]);
+      }
+
+    } catch {
+      // 未知解析度保持為 0，不虛構尺寸。
+    }
+  }
+
+  return {
+    width,
+    height
+  };
+}
+
+function isMp4Variant(variant) {
+  const url = mediaUrl(
+    variant?.url,
+    'video.twimg.com'
+  );
+
+  if (
+    !url ||
+    !url.pathname.toLowerCase().endsWith('.mp4')
+  ) {
+    return false;
+  }
+
+  const container = String(
+    variant.container || ''
+  ).toLowerCase();
+
+  return (
+    container === 'mp4' ||
+    container === 'video/mp4' ||
+    container === ''
+  );
+}
+
 function bestMP4(item) {
-  const formats = Array.isArray(item.formats)
+  const candidates = new Map();
+
+  const formats = Array.isArray(item?.formats)
     ? item.formats
     : [];
 
-  const options = formats.filter(f => {
-    if (
-      !f?.url ||
-      !mediaUrl(f.url, 'video.twimg.com')
-    ) {
-      return false;
+  for (const format of formats) {
+    if (!isMp4Variant(format)) continue;
+
+    const dimensions = inferDimensions(format);
+
+    candidates.set(format.url, {
+      url: format.url,
+      width: dimensions.width,
+      height: dimensions.height,
+      bitrate: number(format.bitrate),
+      size: number(format.size)
+    });
+  }
+
+  // 同時比較主影片網址，避免漏掉 API 單獨提供的較高清版本。
+  if (isMp4Variant(item)) {
+    const dimensions = inferDimensions(item);
+
+    const previous = candidates.get(item.url);
+
+    if (!previous) {
+      candidates.set(item.url, {
+        url: item.url,
+        width: dimensions.width,
+        height: dimensions.height,
+        bitrate: number(item.bitrate),
+        size: number(item.size || item.filesize)
+      });
+    } else {
+      previous.width ||= dimensions.width;
+      previous.height ||= dimensions.height;
+      previous.bitrate ||= number(item.bitrate);
+      previous.size ||= number(
+        item.size || item.filesize
+      );
     }
+  }
 
-    const container = String(
-      f.container || ''
-    ).toLowerCase();
+  const options = [
+    ...candidates.values()
+  ];
 
-    return (
-      container === 'mp4' ||
-      container === 'video/mp4' ||
-      (
-        !container &&
-        /\.mp4(?:\?|$)/i.test(f.url)
-      )
-    );
-  });
-
+  // 第一優先：解析度。
+  // 第二優先：bitrate。
+  // 第三優先：檔案大小。
   options.sort((a, b) =>
-    number(b.width) * number(b.height) -
-    number(a.width) * number(a.height) ||
-    number(b.bitrate) - number(a.bitrate) ||
-    number(b.size) - number(a.size)
+    (b.width * b.height) -
+    (a.width * a.height) ||
+    b.bitrate - a.bitrate ||
+    b.size - a.size
   );
 
-  if (options.length) {
-    return options[0];
-  }
+  if (!options.length) return null;
 
-  if (
-    item.url &&
-    mediaUrl(item.url, 'video.twimg.com') &&
-    /\.mp4(?:\?|$)/i.test(item.url)
-  ) {
-    return item;
-  }
+  const best = options[0];
 
-  return null;
+  const hasUnknownDimensions = options.some(
+    option =>
+      !option.width ||
+      !option.height
+  );
+
+  return {
+    ...best,
+
+    quality:
+      hasUnknownDimensions
+        ? 'partial'
+        : 'listed',
+
+    optionsCount: options.length
+  };
 }
 
 function fromFx(status) {
@@ -191,17 +295,25 @@ function fromFx(status) {
       ? media.all
       : [
           ...(Array.isArray(media.photos)
-            ? media.photos : []),
+            ? media.photos
+            : []),
+
           ...(Array.isArray(media.videos)
-            ? media.videos : [])
+            ? media.videos
+            : [])
         ];
 
   const output = [];
-  let p = 0;
-  let v = 0;
+  const seen = new Set();
+
+  let photoIndex = 0;
+  let videoIndex = 0;
 
   for (const item of all) {
-    if (!item || typeof item !== 'object') {
+    if (
+      !item ||
+      typeof item !== 'object'
+    ) {
       continue;
     }
 
@@ -209,59 +321,98 @@ function fromFx(status) {
       item.type || ''
     ).toLowerCase();
 
-    if (type === 'photo' || type === 'image') {
-      const url = originalPhoto(item.url);
+    if (
+      type === 'photo' ||
+      type === 'image'
+    ) {
+      const url = originalPhoto(
+        item.url
+      );
 
-      if (!url) continue;
+      if (!url || seen.has(url)) continue;
+
+      seen.add(url);
 
       output.push({
         type: 'photo',
-        label: `相片 ${++p}`,
+        label: `相片 ${++photoIndex}`,
         url,
         preview: item.url || url,
-        width: item.width || null,
-        height: item.height || null,
-        format: photoFormat(url, item.format)
+        width: number(item.width),
+        height: number(item.height),
+        format: photoFormat(url, item.format),
+        quality: 'original'
       });
 
-    } else if (
-      type === 'video' ||
-      type === 'gif' ||
-      type === 'animated_gif'
+      continue;
+    }
+
+    if (
+      [
+        'video',
+        'gif',
+        'animated_gif'
+      ].includes(type)
     ) {
       const best = bestMP4(item);
 
-      if (!best) continue;
-
-      output.push({
-        type: type === 'video' ? 'video' : 'gif',
-        label:
-          `${type === 'video' ? '影片' : 'GIF'} ${++v}`,
-        url: best.url,
-        preview: item.thumbnail_url || '',
-        width: best.width || item.width || null,
-        height: best.height || item.height || null,
-        bitrate: best.bitrate || null,
-        format: 'mp4'
-      });
-
-    } else if (type === 'mosaic_photo') {
-      const u =
-        item.formats?.jpeg ||
-        item.formats?.webp;
-
-      if (!u || !mediaUrl(u, 'pbs.twimg.com')) {
+      if (!best || seen.has(best.url)) {
         continue;
       }
 
+      seen.add(best.url);
+
+      output.push({
+        type:
+          type === 'video'
+            ? 'video'
+            : 'gif',
+
+        label:
+          `${
+            type === 'video'
+              ? '影片'
+              : 'GIF'
+          } ${++videoIndex}`,
+
+        url: best.url,
+
+        preview:
+          item.thumbnail_url ||
+          item.preview_image_url ||
+          '',
+
+        width: best.width || null,
+        height: best.height || null,
+        bitrate: best.bitrate || null,
+        format: 'mp4',
+        quality: best.quality,
+        optionsCount: best.optionsCount
+      });
+
+      continue;
+    }
+
+    if (type === 'mosaic_photo') {
+      const raw =
+        item.formats?.jpeg ||
+        item.formats?.webp;
+
+      const url = originalPhoto(raw);
+
+      if (!url || seen.has(url)) continue;
+
+      seen.add(url);
+
       output.push({
         type: 'photo',
-        label: `相片 ${++p}`,
-        url: originalPhoto(u),
-        preview: u,
-        width: item.width || null,
-        height: item.height || null,
-        format: photoFormat(u)
+        label: `拼圖 ${++photoIndex}`,
+        url,
+        preview: raw,
+        width: number(item.width),
+        height: number(item.height),
+        format: photoFormat(url),
+        quality: 'mosaic'
       });
     }
   }
@@ -271,8 +422,10 @@ function fromFx(status) {
 
 function fromVx(data) {
   const output = [];
-  let p = 0;
-  let v = 0;
+  const seen = new Set();
+
+  let photoIndex = 0;
+  let videoIndex = 0;
 
   const entries =
     Array.isArray(data.media_extended) &&
@@ -280,47 +433,71 @@ function fromVx(data) {
       ? data.media_extended
       : (
           Array.isArray(data.mediaURLs)
-            ? data.mediaURLs.map(url => ({ url }))
+            ? data.mediaURLs.map(
+                url => ({ url })
+              )
             : []
         );
 
   for (const item of entries) {
     if (!item?.url) continue;
 
-    let host = '';
+    const urlObject = mediaUrl(item.url);
 
-    try {
-      host = new URL(item.url).hostname;
-    } catch {
+    if (
+      !urlObject ||
+      seen.has(urlObject.href)
+    ) {
       continue;
     }
 
-    if (host === 'pbs.twimg.com') {
+    seen.add(urlObject.href);
+
+    if (
+      urlObject.hostname === 'pbs.twimg.com'
+    ) {
       const url = originalPhoto(item.url);
+
+      if (!url) continue;
 
       output.push({
         type: 'photo',
-        label: `相片 ${++p}`,
+        label: `相片 ${++photoIndex}`,
         url,
         preview: item.thumbnail_url || item.url,
-        width: item.size?.width || null,
-        height: item.size?.height || null,
-        format: photoFormat(url)
+        width: number(item.size?.width),
+        height: number(item.size?.height),
+        format: photoFormat(url),
+        quality: 'original'
       });
 
     } else if (
-      host === 'video.twimg.com' &&
-      /\.mp4(?:\?|$)/i.test(item.url)
+      urlObject.hostname === 'video.twimg.com' &&
+      urlObject.pathname.toLowerCase().endsWith('.mp4')
     ) {
+      const dimensions = inferDimensions({
+        url: item.url
+      });
+
       output.push({
         type: 'video',
-        label: `影片 ${++v}`,
+        label: `影片 ${++videoIndex}`,
         url: item.url,
         preview: item.thumbnail_url || '',
-        width: item.size?.width || null,
-        height: item.size?.height || null,
-        bitrate: null,
-        format: 'mp4'
+        width:
+          dimensions.width ||
+          number(item.size?.width) ||
+          null,
+
+        height:
+          dimensions.height ||
+          number(item.size?.height) ||
+          null,
+
+        bitrate: number(item.bitrate) || null,
+        format: 'mp4',
+        quality: 'partial',
+        optionsCount: 1
       });
     }
   }
@@ -328,119 +505,332 @@ function fromVx(data) {
   return output;
 }
 
-async function getJson(url) {
-  const response = await fetch(url, {
-    headers: {
-      'Accept': 'application/json'
-    },
-    signal: AbortSignal.timeout(7000),
-    redirect: 'follow'
-  });
+function parseRetryAfter(value) {
+  if (!value) return 0;
 
-  let data;
+  const seconds = Number(value);
+
+  if (
+    Number.isFinite(seconds) &&
+    seconds >= 0
+  ) {
+    return Math.ceil(seconds * 1000);
+  }
+
+  const date = Date.parse(value);
+
+  return Number.isFinite(date)
+    ? Math.max(0, date - Date.now())
+    : 0;
+}
+
+async function fetchJsonOnce(url) {
+  let response;
 
   try {
-    data = await response.json();
-  } catch {
-    throw new Error(
-      `HTTP ${response.status} 非 JSON 回應`
+    response = await fetch(url, {
+      headers: {
+        'Accept': 'application/json',
+
+        // 關鍵修復：主動提供非空 User-Agent。
+        'User-Agent': APP_USER_AGENT
+      },
+
+      signal: AbortSignal.timeout(10000),
+      redirect: 'follow'
+    });
+
+  } catch (cause) {
+    const error = new Error(
+      `連線失敗：${String(
+        cause?.message || cause
+      ).slice(0, 100)}`
     );
+
+    error.status = 0;
+
+    throw error;
   }
+
+  const text = await response.text();
+
+  let data = null;
+
+  try {
+    data = text
+      ? JSON.parse(text)
+      : null;
+
+  } catch {
+    const error = new Error(
+      `HTTP ${response.status} 非 JSON 回應：${text.slice(0, 100)}`
+    );
+
+    error.status = response.status;
+
+    error.retryAfterMs = parseRetryAfter(
+      response.headers.get('retry-after')
+    );
+
+    throw error;
+  }
+
+  const apiCode = Number(data?.code);
+
+  const effectiveStatus =
+    !response.ok
+      ? response.status
+      : (
+          apiCode > 0
+            ? apiCode
+            : response.status
+        );
 
   if (
     !response.ok ||
-    !data ||
-    (data.code && data.code !== 200)
+    (apiCode > 0 && apiCode !== 200) ||
+    !data
   ) {
-    throw new Error(
-      `HTTP ${response.status} / code ${data?.code || '?'}`
+    const detail =
+      data?.message ||
+      data?.error ||
+      data?.status?.reason ||
+      data?.reason ||
+      '';
+
+    const error = new Error(
+      `HTTP ${response.status}` +
+      (
+        apiCode > 0 &&
+        apiCode !== response.status
+          ? ` / API code ${apiCode}`
+          : ''
+      ) +
+      (
+        detail
+          ? `：${String(detail).slice(0, 120)}`
+          : ''
+      )
     );
+
+    error.status = effectiveStatus;
+    error.httpStatus = response.status;
+
+    error.retryAfterMs = parseRetryAfter(
+      response.headers.get('retry-after')
+    );
+
+    throw error;
   }
 
   return data;
 }
 
+async function getJson(
+  url,
+  sourceName = 'API'
+) {
+  const maxAttempts = 3;
+
+  let lastError;
+
+  for (
+    let attempt = 0;
+    attempt < maxAttempts;
+    attempt++
+  ) {
+    try {
+      return await fetchJsonOnce(url);
+
+    } catch (error) {
+      lastError = error;
+
+      const status =
+        Number(error.status) || 0;
+
+      // 401 / 403 不作無意義重試。
+      // 404 只重試一次。
+      // 429、5xx 和網絡錯誤才使用退避重試。
+      const retryable =
+        status === 0 ||
+        status === 408 ||
+        status === 429 ||
+        status === 404 ||
+        (status >= 500 && status <= 599);
+
+      if (
+        !retryable ||
+        attempt === maxAttempts - 1
+      ) {
+        break;
+      }
+
+      if (
+        status === 404 &&
+        attempt >= 1
+      ) {
+        break;
+      }
+
+      const retryAfter =
+        Number(error.retryAfterMs) || 0;
+
+      if (
+        status === 429 &&
+        retryAfter > 8000
+      ) {
+        error.message +=
+          `；${sourceName} 要求等待 ${
+            Math.ceil(retryAfter / 1000)
+          } 秒，請稍後再試`;
+
+        break;
+      }
+
+      const delays = [
+        500,
+        1200
+      ];
+
+      const delay = retryAfter > 0
+        ? retryAfter
+        : delays[
+            Math.min(
+              attempt,
+              delays.length - 1
+            )
+          ];
+
+      await wait(delay);
+    }
+  }
+
+  throw lastError ||
+    new Error(`${sourceName} 請求失敗`);
+}
+
 async function resolvePost(post) {
-  const paths = [
+  const sources = [
     {
       name: 'FxTwitter v2',
+
       url:
         `https://api.fxtwitter.com/2/status/${post.id}`,
-      parse: d => ({
-        status: d.status,
-        media: fromFx(d.status)
+
+      parse: data => ({
+        status: data.status,
+        media: fromFx(data.status)
       })
     },
+
     {
-      name: 'FxTwitter 備援',
+      name: 'FxTwitter legacy',
+
       url:
         'https://api.fxtwitter.com/' +
         `${encodeURIComponent(post.handle)}/status/${post.id}`,
-      parse: d => ({
-        status: d.tweet || d.status,
-        media: fromFx(d.tweet || d.status)
-      })
+
+      parse: data => {
+        const status =
+          data.tweet || data.status;
+
+        return {
+          status,
+          media: fromFx(status)
+        };
+      }
     },
+
     {
-      name: 'VXTwitter 備援',
+      name: 'VXTwitter',
+
       url:
         'https://api.vxtwitter.com/' +
         `${encodeURIComponent(post.handle)}/status/${post.id}`,
-      parse: d => ({
+
+      parse: data => ({
         status: {
-          id: d.tweetID || post.id,
-          text: d.text || '',
+          id: data.tweetID || post.id,
+          text: data.text || '',
+
           author: {
-            name: d.user_name || '',
-            screen_name: d.user_screen_name || ''
+            name: data.user_name || '',
+            screen_name: data.user_screen_name || ''
           }
         },
-        media: fromVx(d)
+
+        media: fromVx(data)
       })
     }
   ];
 
   const errors = [];
 
-  for (const path of paths) {
-    const attempts =
-      path.name === 'FxTwitter v2' ? 2 : 1;
+  let skipFxLegacy = false;
 
-    for (let i = 0; i < attempts; i++) {
-      if (i) await wait(500);
+  for (const source of sources) {
+    if (
+      source.name === 'FxTwitter legacy' &&
+      skipFxLegacy
+    ) {
+      continue;
+    }
 
-      try {
-        const data = await getJson(path.url);
-        const parsed = path.parse(data);
+    try {
+      const data = await getJson(
+        source.url,
+        source.name
+      );
 
-        if (
-          !parsed.status ||
-          parsed.status.type === 'tombstone'
-        ) {
-          throw new Error('帖子不可公開讀取');
-        }
+      const parsed = source.parse(data);
 
-        if (!parsed.media.length) {
-          throw new Error('未找到可用 MP4／圖片');
-        }
-
-        return {
-          ...parsed,
-          source: path.name
-        };
-
-      } catch (e) {
-        errors.push(
-          `${path.name}: ${
-            String(e?.message || e).slice(0, 65)
-          }`
+      if (
+        !parsed.status ||
+        parsed.status.type === 'tombstone'
+      ) {
+        throw new Error(
+          '帖子不可公開讀取'
         );
+      }
+
+      if (
+        !Array.isArray(parsed.media) ||
+        parsed.media.length === 0
+      ) {
+        throw new Error(
+          'API 成功回應，但沒有找到可下載的 MP4／圖片'
+        );
+      }
+
+      return {
+        ...parsed,
+        source: source.name
+      };
+
+    } catch (error) {
+      errors.push(
+        `${source.name}: ${
+          String(
+            error?.message || error
+          ).slice(0, 120)
+        }`
+      );
+
+      // FxTwitter v2 如果 401 / 429，
+      // 不再浪費請求呼叫同一服務的 legacy 版本。
+      if (
+        source.name === 'FxTwitter v2' &&
+        [401, 429].includes(
+          Number(error.status)
+        )
+      ) {
+        skipFxLegacy = true;
       }
     }
   }
 
-  console.log(
-    'X parsing failures',
+  console.error(
+    'X parsing failures for post',
     post.id,
     errors.join(' | ')
   );
@@ -453,12 +843,16 @@ async function handleApi(request) {
 
   try {
     post = parsePostLink(
-      new URL(request.url).searchParams.get('url')
+      new URL(request.url)
+        .searchParams
+        .get('url')
     );
-  } catch (e) {
+
+  } catch (error) {
     return json({
       ok: false,
-      error: e.message
+      error: error.message,
+      retryable: false
     }, 400);
   }
 
@@ -466,37 +860,50 @@ async function handleApi(request) {
 
   if (result.errors) {
     const details = result.errors
-      .map(x => x
-        .replace('FxTwitter v2: ', 'v2 ')
-        .replace('FxTwitter 備援: ', 'Fx備援 ')
-        .replace('VXTwitter 備援: ', 'VX備援 ')
-      )
       .join('；')
-      .slice(0, 190);
+      .slice(0, 650);
+
+    const isRateLimited =
+      result.errors.some(text =>
+        /HTTP 429|API code 429/i.test(text)
+      );
 
     return json({
       ok: false,
-      error: '公開解析來源都未能讀取帖子。' + details,
-      detail: result.errors.join('；'),
+
+      error: isRateLimited
+        ? '解析服務目前限流，請稍後再試。' + details
+        : '公開解析來源目前未能讀取帖子。' + details,
+
+      detail: result.errors,
       retryable: true
+
     }, 503);
   }
 
-  const author = result.status.author || {};
+  const author =
+    result.status.author || {};
 
   return json({
     ok: true,
     source: result.source,
 
     post: {
-      id: result.status.id || post.id,
-      url: result.status.url || post.url,
-      text: result.status.text || '',
+      id:
+        result.status.id || post.id,
+
+      url:
+        result.status.url || post.url,
+
+      text:
+        result.status.text || '',
+
       author: {
         name:
           author.name ||
           author.display_name ||
           '',
+
         username:
           author.screen_name ||
           author.username ||
@@ -509,39 +916,36 @@ async function handleApi(request) {
 }
 
 function cleanFilename(value, fallback) {
-  const name = String(value || fallback)
-    .replace(/[\r\n\\/"<>:|?*\x00-\x1F]/g, '_')
+  const filename = String(
+    value || fallback
+  )
+    .replace(
+      /[\r\n\\/"<>:|?*\x00-\x1f]/g,
+      '_'
+    )
     .slice(0, 120);
 
-  return name || fallback;
+  return filename || fallback;
 }
 
 async function handleDownload(request) {
-  if (!['GET', 'HEAD'].includes(request.method)) {
-    return new Response('Method not allowed', {
-      status: 405
-    });
+  if (
+    !['GET', 'HEAD'].includes(request.method)
+  ) {
+    return new Response(
+      'Method not allowed',
+      { status: 405 }
+    );
   }
 
   const params =
     new URL(request.url).searchParams;
 
-  let upstreamUrl;
+  const upstreamUrl = mediaUrl(
+    params.get('url')
+  );
 
-  try {
-    upstreamUrl = new URL(
-      params.get('url')
-    );
-  } catch {
-    return new Response('Invalid media URL', {
-      status: 400
-    });
-  }
-
-  if (
-    upstreamUrl.protocol !== 'https:' ||
-    !MEDIA_HOSTS.has(upstreamUrl.hostname)
-  ) {
+  if (!upstreamUrl) {
     return new Response(
       'Media host not allowed',
       { status: 403 }
@@ -553,18 +957,17 @@ async function handleDownload(request) {
     'Accept-Encoding': 'identity'
   });
 
-  for (
-    const h of [
-      'range',
-      'if-range',
-      'if-none-match',
-      'if-modified-since'
-    ]
-  ) {
-    const value = request.headers.get(h);
+  // 保留 Safari 分段下載及續傳資訊。
+  for (const name of [
+    'range',
+    'if-range',
+    'if-none-match',
+    'if-modified-since'
+  ]) {
+    const value = request.headers.get(name);
 
     if (value) {
-      headers.set(h, value);
+      headers.set(name, value);
     }
   }
 
@@ -579,7 +982,13 @@ async function handleDownload(request) {
         redirect: 'follow'
       }
     );
-  } catch {
+
+  } catch (error) {
+    console.error(
+      'Media CDN fetch failed',
+      error
+    );
+
     return new Response(
       'Media CDN temporarily unavailable',
       { status: 502 }
@@ -593,51 +1002,53 @@ async function handleDownload(request) {
     );
   }
 
-  const resHeaders = new Headers();
+  const responseHeaders =
+    new Headers();
 
-  for (
-    const h of [
-      'content-type',
-      'content-length',
-      'content-range',
-      'accept-ranges',
-      'etag',
-      'last-modified'
-    ]
-  ) {
-    const value = upstream.headers.get(h);
+  for (const name of [
+    'content-type',
+    'content-length',
+    'content-range',
+    'accept-ranges',
+    'etag',
+    'last-modified'
+  ]) {
+    const value =
+      upstream.headers.get(name);
 
     if (value) {
-      resHeaders.set(h, value);
+      responseHeaders.set(name, value);
     }
   }
 
-  const fallback =
-    upstreamUrl.hostname === 'video.twimg.com'
-      ? 'X-video.mp4'
-      : 'X-photo.jpg';
+  const isVideo =
+    upstreamUrl.hostname === 'video.twimg.com';
+
+  const fallback = isVideo
+    ? 'X-video.mp4'
+    : 'X-photo.jpg';
 
   const filename = cleanFilename(
     params.get('filename'),
     fallback
   );
 
-  const ascii = filename.replace(
-    /[^\x20-\x7E]/g,
+  const asciiFilename = filename.replace(
+    /[^\x20-\x7e]/g,
     '_'
   );
 
-  resHeaders.set(
+  responseHeaders.set(
     'Content-Disposition',
-    `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(filename)}`
+    `attachment; filename="${asciiFilename}"; filename*=UTF-8''${encodeURIComponent(filename)}`
   );
 
-  resHeaders.set(
+  responseHeaders.set(
     'Cache-Control',
     'private, no-store'
   );
 
-  resHeaders.set(
+  responseHeaders.set(
     'X-Content-Type-Options',
     'nosniff'
   );
@@ -646,9 +1057,10 @@ async function handleDownload(request) {
     request.method === 'HEAD'
       ? null
       : upstream.body,
+
     {
       status: upstream.status,
-      headers: resHeaders
+      headers: responseHeaders
     }
   );
 }
@@ -671,12 +1083,17 @@ export default {
 
       try {
         return await handleApi(request);
-      } catch (e) {
-        console.error('API failure', e);
+
+      } catch (error) {
+        console.error(
+          'API handler failed',
+          error
+        );
 
         return json({
           ok: false,
-          error: '解析器內部錯誤，請查看 Cloudflare Logs'
+          error: '解析器內部錯誤，請查看 Cloudflare Logs',
+          retryable: true
         }, 500);
       }
     }
