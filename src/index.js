@@ -1,19 +1,23 @@
 
 const X_HOSTS = new Set([
-  'x.com', 'www.x.com',
-  'twitter.com', 'www.twitter.com',
-  'mobile.twitter.com', 'm.twitter.com'
+  'x.com', 'www.x.com', 'twitter.com',
+  'www.twitter.com', 'mobile.twitter.com', 'm.twitter.com'
 ]);
 
-const MEDIA_HOSTS = new Set([
-  'video.twimg.com',
-  'pbs.twimg.com'
-]);
+const MEDIA_HOSTS = new Set(['video.twimg.com', 'pbs.twimg.com']);
 
 const APP_USER_AGENT =
-  'XMediaDownloader/1.1 (+https://github.com/tocrod002-cloud/twitter-downloader)';
+  'XMediaDownloader/1.2 (+https://github.com/tocrod002-cloud/twitter-downloader)';
 
-const UPSTREAM_TIMEOUT_MS = 4500;
+const UPSTREAM_TIMEOUT_MS = 3200;
+const QUALITY_GRACE_MS = 700;
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+const number = value => {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+};
 
 function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
@@ -72,26 +76,62 @@ function parsePostLink(raw) {
   };
 }
 
-function number(value) {
-  const n = Number(value);
-
-  return Number.isFinite(n) && n > 0
-    ? n
-    : 0;
-}
-
 function mediaUrl(raw, expectedHost = '') {
   try {
-    const url = new URL(raw);
+    const u = new URL(raw);
 
-    return url.protocol === 'https:' &&
-      MEDIA_HOSTS.has(url.hostname) &&
-      (!expectedHost || url.hostname === expectedHost)
-      ? url
-      : null;
-
+    return (
+      u.protocol === 'https:' &&
+      MEDIA_HOSTS.has(u.hostname) &&
+      (!expectedHost || u.hostname === expectedHost)
+    ) ? u : null;
   } catch {
     return null;
+  }
+}
+
+function originalPhoto(raw) {
+  const u = mediaUrl(raw, 'pbs.twimg.com');
+
+  if (!u) return null;
+
+  u.pathname = u.pathname.replace(
+    /:(?:thumb|small|medium|large|4096x4096)$/i,
+    ':orig'
+  );
+
+  if (!/:orig$/i.test(u.pathname)) {
+    u.searchParams.set('name', 'orig');
+  } else {
+    u.searchParams.delete('name');
+  }
+
+  return u.href;
+}
+
+function photoFormat(raw, proposed = '') {
+  const allowed = ['jpg', 'jpeg', 'png', 'webp'];
+  const p = String(proposed || '').toLowerCase();
+
+  if (allowed.includes(p)) {
+    return p === 'jpeg' ? 'jpg' : p;
+  }
+
+  try {
+    const u = new URL(raw);
+    const q = (u.searchParams.get('format') || '').toLowerCase();
+
+    if (allowed.includes(q)) {
+      return q === 'jpeg' ? 'jpg' : q;
+    }
+
+    const path = u.pathname.match(
+      /\.(jpg|jpeg|png|webp)(?::|$)/i
+    )?.[1]?.toLowerCase();
+
+    return path === 'jpeg' ? 'jpg' : (path || 'jpg');
+  } catch {
+    return 'jpg';
   }
 }
 
@@ -101,102 +141,44 @@ function inferDimensions(item) {
 
   if (!width || !height) {
     try {
-      const url = new URL(item?.url || '');
+      const u = new URL(item?.url || '');
 
-      const match = url.pathname.match(
+      const m = u.pathname.match(
         /\/(\d{2,5})x(\d{2,5})(?:\/|$)/i
       );
 
-      if (match) {
-        width = Number(match[1]);
-        height = Number(match[2]);
+      if (m) {
+        width = Number(m[1]);
+        height = Number(m[2]);
       }
-
-    } catch {
-      // 無法取得尺寸時，不虛構解析度。
-    }
+    } catch {}
   }
 
   return { width, height };
 }
 
-function originalPhoto(raw) {
-  const url = mediaUrl(
-    raw,
-    'pbs.twimg.com'
-  );
-
-  if (!url) return null;
-
-  url.searchParams.set('name', 'orig');
-
-  return url.href;
-}
-
-function photoFormat(raw, proposed = '') {
-  const allowed = [
-    'jpg', 'jpeg', 'png', 'webp'
-  ];
-
-  const candidate =
-    String(proposed || '').toLowerCase();
-
-  if (allowed.includes(candidate)) {
-    return candidate === 'jpeg'
-      ? 'jpg'
-      : candidate;
-  }
-
-  try {
-    const url = new URL(raw);
-
-    const queryFormat = String(
-      url.searchParams.get('format') || ''
-    ).toLowerCase();
-
-    if (allowed.includes(queryFormat)) {
-      return queryFormat === 'jpeg'
-        ? 'jpg'
-        : queryFormat;
-    }
-
-    const pathFormat = url.pathname.match(
-      /\.(jpg|jpeg|png|webp)$/i
-    )?.[1]?.toLowerCase();
-
-    return pathFormat === 'jpeg'
-      ? 'jpg'
-      : (pathFormat || 'jpg');
-
-  } catch {
-    return 'jpg';
-  }
-}
-
-function isMp4Variant(variant) {
-  const url = mediaUrl(
-    variant?.url,
+function isMp4(item) {
+  const u = mediaUrl(
+    item?.url,
     'video.twimg.com'
   );
 
-  if (
-    !url ||
-    !url.pathname.toLowerCase().endsWith('.mp4')
-  ) {
+  if (!u || !u.pathname.toLowerCase().endsWith('.mp4')) {
     return false;
   }
 
-  const container = String(
-    variant.container || ''
+  const c = String(
+    item.container || ''
   ).toLowerCase();
 
   return (
-    container === 'mp4' ||
-    container === 'video/mp4' ||
-    container === ''
+    c === '' ||
+    c === 'mp4' ||
+    c === 'video/mp4'
   );
 }
 
+// 最高解析度優先，其次比較 bitrate 和檔案大小。
 function bestMP4(item) {
   const candidates = new Map();
 
@@ -204,93 +186,84 @@ function bestMP4(item) {
     ? item.formats
     : [];
 
-  for (const variant of formats) {
-    if (!isMp4Variant(variant)) continue;
+  for (const f of formats) {
+    if (!isMp4(f)) continue;
 
-    const dims = inferDimensions(variant);
+    const d = inferDimensions(f);
 
-    candidates.set(variant.url, {
-      url: variant.url,
-      width: dims.width,
-      height: dims.height,
-      bitrate: number(variant.bitrate),
-      size: number(variant.size)
+    candidates.set(f.url, {
+      url: f.url,
+      width: d.width,
+      height: d.height,
+      bitrate: number(f.bitrate),
+      size: number(f.size)
     });
   }
 
-  // 主影片 URL 也納入比較。
-  if (isMp4Variant(item)) {
-    const dims = inferDimensions(item);
-    const previous = candidates.get(item.url);
+  if (isMp4(item)) {
+    const d = inferDimensions(item);
+    const old = candidates.get(item.url);
 
-    if (!previous) {
+    if (!old) {
       candidates.set(item.url, {
         url: item.url,
-        width: dims.width,
-        height: dims.height,
+        width: d.width,
+        height: d.height,
         bitrate: number(item.bitrate),
         size: number(item.size || item.filesize)
       });
     } else {
-      previous.width ||= dims.width;
-      previous.height ||= dims.height;
-      previous.bitrate ||= number(item.bitrate);
-      previous.size ||= number(item.size || item.filesize);
+      old.width ||= d.width;
+      old.height ||= d.height;
+      old.bitrate ||= number(item.bitrate);
+      old.size ||= number(item.size || item.filesize);
     }
   }
 
-  const options = [...candidates.values()];
+  const list = [...candidates.values()];
 
-  options.sort((a, b) =>
-    (b.width * b.height) -
-    (a.width * a.height) ||
+  list.sort((a, b) =>
+    (b.width * b.height) - (a.width * a.height) ||
     b.bitrate - a.bitrate ||
     b.size - a.size
   );
 
-  if (!options.length) return null;
+  if (!list.length) return null;
 
-  const best = options[0];
-
-  const dimensionsIncomplete =
-    options.some(v => !v.width || !v.height);
+  const best = list[0];
 
   return {
     ...best,
-    quality: dimensionsIncomplete
-      ? 'partial'
-      : 'listed',
-    optionsCount: options.length
+    quality:
+      list.length > 1 &&
+      list.every(v => v.width && v.height)
+        ? 'listed'
+        : 'partial',
+    optionsCount: list.length
   };
 }
 
 function fromFx(status) {
-  const media = status?.media || {};
+  const m = status?.media || {};
 
   const all =
-    Array.isArray(media.all) && media.all.length
-      ? media.all
+    Array.isArray(m.all) && m.all.length
+      ? m.all
       : [
-          ...(Array.isArray(media.photos)
-            ? media.photos
-            : []),
-          ...(Array.isArray(media.videos)
-            ? media.videos
-            : [])
+          ...(Array.isArray(m.photos) ? m.photos : []),
+          ...(Array.isArray(m.videos) ? m.videos : [])
         ];
 
-  const output = [];
+  const out = [];
   const seen = new Set();
 
-  let photoIndex = 0;
-  let videoIndex = 0;
+  let p = 0;
+  let v = 0;
 
   for (const item of all) {
     if (!item || typeof item !== 'object') continue;
 
-    const type = String(
-      item.type || ''
-    ).toLowerCase();
+    const type = String(item.type || '').toLowerCase();
 
     if (type === 'photo' || type === 'image') {
       const url = originalPhoto(item.url);
@@ -299,9 +272,9 @@ function fromFx(status) {
 
       seen.add(url);
 
-      output.push({
+      out.push({
         type: 'photo',
-        label: `相片 ${++photoIndex}`,
+        label: `相片 ${++p}`,
         url,
         preview: item.url || url,
         width: number(item.width),
@@ -310,10 +283,7 @@ function fromFx(status) {
         quality: 'original'
       });
 
-      continue;
-    }
-
-    if (
+    } else if (
       ['video', 'gif', 'animated_gif'].includes(type)
     ) {
       const best = bestMP4(item);
@@ -322,20 +292,15 @@ function fromFx(status) {
 
       seen.add(best.url);
 
-      output.push({
+      out.push({
         type: type === 'video' ? 'video' : 'gif',
-
-        label:
-          `${type === 'video' ? '影片' : 'GIF'} ${++videoIndex}`,
-
+        label: `${type === 'video' ? '影片' : 'GIF'} ${++v}`,
         url: best.url,
-
         preview:
           item.thumbnail_url ||
           item.preview_image_url ||
           item.poster ||
           '',
-
         width: best.width || number(item.width) || null,
         height: best.height || number(item.height) || null,
         bitrate: best.bitrate || null,
@@ -344,10 +309,7 @@ function fromFx(status) {
         optionsCount: best.optionsCount
       });
 
-      continue;
-    }
-
-    if (type === 'mosaic_photo') {
+    } else if (type === 'mosaic_photo') {
       const raw =
         item.formats?.jpeg ||
         item.formats?.webp;
@@ -358,9 +320,9 @@ function fromFx(status) {
 
       seen.add(url);
 
-      output.push({
+      out.push({
         type: 'photo',
-        label: `拼圖 ${++photoIndex}`,
+        label: `拼圖 ${++p}`,
         url,
         preview: raw,
         width: number(item.width),
@@ -371,7 +333,7 @@ function fromFx(status) {
     }
   }
 
-  return output;
+  return out;
 }
 
 function fromVx(data) {
@@ -385,32 +347,27 @@ function fromVx(data) {
             : []
         );
 
-  const output = [];
+  const out = [];
   const seen = new Set();
 
-  let photoIndex = 0;
-  let videoIndex = 0;
+  let p = 0;
+  let v = 0;
 
   for (const item of entries) {
-    const urlObject = mediaUrl(item?.url);
+    const u = mediaUrl(item?.url);
 
-    if (
-      !urlObject ||
-      seen.has(urlObject.href)
-    ) {
-      continue;
-    }
+    if (!u || seen.has(u.href)) continue;
 
-    seen.add(urlObject.href);
+    seen.add(u.href);
 
-    if (urlObject.hostname === 'pbs.twimg.com') {
+    if (u.hostname === 'pbs.twimg.com') {
       const url = originalPhoto(item.url);
 
       if (!url) continue;
 
-      output.push({
+      out.push({
         type: 'photo',
-        label: `相片 ${++photoIndex}`,
+        label: `相片 ${++p}`,
         url,
         preview: item.thumbnail_url || item.url,
         width: number(item.size?.width),
@@ -420,172 +377,156 @@ function fromVx(data) {
       });
 
     } else if (
-      urlObject.hostname === 'video.twimg.com' &&
-      urlObject.pathname.toLowerCase().endsWith('.mp4')
+      u.hostname === 'video.twimg.com' &&
+      u.pathname.toLowerCase().endsWith('.mp4')
     ) {
-      const dims = inferDimensions({
-        url: item.url
-      });
+      const best = bestMP4(item);
 
-      output.push({
-        type: 'video',
-        label: `影片 ${++videoIndex}`,
+      const chosen = best || {
         url: item.url,
-        preview: item.thumbnail_url || '',
-        width:
-          dims.width ||
-          number(item.size?.width) ||
-          null,
-
-        height:
-          dims.height ||
-          number(item.size?.height) ||
-          null,
-
-        bitrate: number(item.bitrate) || null,
-        format: 'mp4',
+        ...inferDimensions({ url: item.url }),
+        bitrate: number(item.bitrate),
         quality: 'partial',
         optionsCount: 1
+      };
+
+      out.push({
+        type: 'video',
+        label: `影片 ${++v}`,
+        url: chosen.url,
+        preview: item.thumbnail_url || '',
+        width:
+          chosen.width ||
+          number(item.size?.width) ||
+          null,
+        height:
+          chosen.height ||
+          number(item.size?.height) ||
+          null,
+        bitrate: chosen.bitrate || null,
+        format: 'mp4',
+        quality: best?.quality || 'partial',
+        optionsCount: chosen.optionsCount || 1
       });
     }
   }
 
-  return output;
+  return out;
 }
 
-async function fetchJsonOnce(
-  url,
-  sourceName,
-  externalSignal = null
-) {
-  const controller = new AbortController();
+// 單次請求逾時涵蓋 fetch 和完整 JSON body。
+async function fetchJson(url, sourceName, parentSignal) {
+  const c = new AbortController();
 
-  const timeout = setTimeout(
-    () => controller.abort(),
-    UPSTREAM_TIMEOUT_MS
-  );
+  const onAbort = () => c.abort();
 
-  const abortFromParent = () =>
-    controller.abort();
-
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      controller.abort();
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      c.abort();
     } else {
-      externalSignal.addEventListener(
+      parentSignal.addEventListener(
         'abort',
-        abortFromParent,
+        onAbort,
         { once: true }
       );
     }
   }
 
-  let response;
-  let text;
+  const timer = setTimeout(
+    () => c.abort(),
+    UPSTREAM_TIMEOUT_MS
+  );
 
   try {
-    response = await fetch(url, {
+    const response = await fetch(url, {
       headers: {
-        'Accept': 'application/json',
+        Accept: 'application/json',
         'User-Agent': APP_USER_AGENT
       },
-      signal: controller.signal,
+      signal: c.signal,
       redirect: 'follow'
     });
 
-    text = await response.text();
+    const text = await response.text();
+
+    let data;
+
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      const e = new Error(
+        `${sourceName} HTTP ${response.status} 非 JSON 回應`
+      );
+      e.status = response.status;
+      throw e;
+    }
+
+    const apiCode = Number(data?.code) || 0;
+
+    const status = !response.ok
+      ? response.status
+      : (apiCode && apiCode !== 200 ? apiCode : response.status);
+
+    if (
+      !response.ok ||
+      !data ||
+      (apiCode && apiCode !== 200)
+    ) {
+      const detail =
+        data?.message ||
+        data?.error ||
+        data?.status?.reason ||
+        '';
+
+      const e = new Error(
+        `${sourceName} HTTP ${response.status}` +
+        (
+          apiCode && apiCode !== response.status
+            ? ` / code ${apiCode}`
+            : ''
+        ) +
+        (
+          detail
+            ? `：${String(detail).slice(0, 80)}`
+            : ''
+        )
+      );
+
+      e.status = status;
+      throw e;
+    }
+
+    return data;
+
+  } catch (error) {
+    if (c.signal.aborted && error.name === 'AbortError') {
+      const e = new Error(`${sourceName} 超時或已取消`);
+      e.status = 408;
+      throw e;
+    }
+
+    throw error;
 
   } finally {
-    clearTimeout(timeout);
+    clearTimeout(timer);
 
-    if (externalSignal) {
-      externalSignal.removeEventListener(
-        'abort',
-        abortFromParent
-      );
+    if (parentSignal) {
+      parentSignal.removeEventListener('abort', onAbort);
     }
   }
-
-  let data = null;
-
-  try {
-    data = text
-      ? JSON.parse(text)
-      : null;
-
-  } catch {
-    const error = new Error(
-      `HTTP ${response.status} 非 JSON 回應`
-    );
-
-    error.status = response.status;
-
-    throw error;
-  }
-
-  const apiCode =
-    Number(data?.code) || 0;
-
-  const effectiveStatus =
-    !response.ok
-      ? response.status
-      : (
-          apiCode && apiCode !== 200
-            ? apiCode
-            : response.status
-        );
-
-  if (
-    !response.ok ||
-    !data ||
-    (apiCode && apiCode !== 200)
-  ) {
-    const detail =
-      data?.message ||
-      data?.error ||
-      data?.status?.reason ||
-      '';
-
-    const error = new Error(
-      `${sourceName} HTTP ${response.status}` +
-      (
-        apiCode && apiCode !== response.status
-          ? ` / code ${apiCode}`
-          : ''
-      ) +
-      (
-        detail
-          ? `：${String(detail).slice(0, 90)}`
-          : ''
-      )
-    );
-
-    error.status = effectiveStatus;
-
-    throw error;
-  }
-
-  return data;
 }
 
-function parseFxPayload(data) {
+function parseFx(data) {
   const status = data?.status;
 
-  if (
-    !status ||
-    status.type === 'tombstone'
-  ) {
-    throw new Error(
-      '帖子不存在或不可公開讀取'
-    );
+  if (!status || status.type === 'tombstone') {
+    throw new Error('帖子不存在或不可公開讀取');
   }
 
   const media = fromFx(status);
 
   if (!media.length) {
-    throw new Error(
-      'FxTwitter 已回應，但沒有可下載媒體'
-    );
+    throw new Error('FxTwitter 成功回應，但沒有可下載媒體');
   }
 
   return {
@@ -595,55 +536,21 @@ function parseFxPayload(data) {
   };
 }
 
-function parseLegacyPayload(data) {
-  const status =
-    data?.tweet ||
-    data?.status;
-
-  if (
-    !status ||
-    status.type === 'tombstone'
-  ) {
-    throw new Error(
-      'Legacy API 沒有提供可讀取帖子'
-    );
-  }
-
-  const media = fromFx(status);
-
-  if (!media.length) {
-    throw new Error(
-      'Legacy API 沒有提供可下載媒體'
-    );
-  }
-
-  return {
-    status,
-    media,
-    source: 'FxTwitter legacy'
-  };
-}
-
-function parseVxPayload(data, post) {
+function parseVx(data, post) {
   if (!data || data.error) {
-    throw new Error(
-      data?.error ||
-      'VXTwitter 沒有提供帖子'
-    );
+    throw new Error(data?.error || 'VXTwitter 沒有提供帖子');
   }
 
   const media = fromVx(data);
 
   if (!media.length) {
-    throw new Error(
-      'VXTwitter 沒有提供可下載媒體'
-    );
+    throw new Error('VXTwitter 沒有提供可下載媒體');
   }
 
   return {
     status: {
       id: data.tweetID || post.id,
-      url: post.url,
+      url: data.tweetURL || post.url,
       text: data.text || '',
       author: {
         name: data.user_name || '',
@@ -655,100 +562,128 @@ function parseVxPayload(data, post) {
   };
 }
 
-async function resolvePost(post) {
-  const errors = [];
-  let fxStatus = 0;
+function settle(provider, promise) {
+  return promise.then(
+    value => ({ ok: true, provider, value }),
+    error => ({ ok: false, provider, error })
+  );
+}
 
+// 同時請求兩個解析來源，不再依序等待。
+async function resolvePost(post) {
   const started = Date.now();
 
-  // 第一優先：FxTwitter v2，只請求一次。
-  try {
-    const data = await fetchJsonOnce(
+  const fxController = new AbortController();
+  const vxController = new AbortController();
+
+  const fxPromise = settle('fx', (async () => {
+    const data = await fetchJson(
       `https://api.fxtwitter.com/2/status/${post.id}`,
-      'FxTwitter v2'
+      'FxTwitter v2',
+      fxController.signal
     );
+
+    return parseFx(data);
+  })());
+
+  const vxPromise = settle('vx', (async () => {
+    const data = await fetchJson(
+      `https://api.vxtwitter.com/${encodeURIComponent(post.handle)}/status/${post.id}`,
+      'VXTwitter',
+      vxController.signal
+    );
+
+    return parseVx(data, post);
+  })());
+
+  const first = await Promise.race([
+    fxPromise,
+    vxPromise
+  ]);
+
+  // 完整格式清單先回來，立即採用 FxTwitter。
+  if (first.ok && first.provider === 'fx') {
+    vxController.abort();
 
     return {
-      ...parseFxPayload(data),
+      ...first.value,
       elapsedMs: Date.now() - started
     };
-
-  } catch (error) {
-    fxStatus = Number(error.status) || 0;
-
-    errors.push(
-      String(error.message || error)
-    );
   }
 
-  // 404 才同時嘗試兩個備援端點。
-  if (fxStatus === 404) {
-    const fallbackController =
-      new AbortController();
+  // VX 先返回時，短暫等候完整 MP4 清單。
+  if (first.ok && first.provider === 'vx') {
+    const fxGrace = await Promise.race([
+      fxPromise,
+      sleep(QUALITY_GRACE_MS).then(() => null)
+    ]);
 
-    const signal =
-      fallbackController.signal;
-
-    const fallbacks = [
-      (async () => {
-        const data = await fetchJsonOnce(
-          `https://api.fxtwitter.com/${encodeURIComponent(post.handle)}/status/${post.id}`,
-          'FxTwitter legacy',
-          signal
-        );
-
-        return parseLegacyPayload(data);
-      })(),
-
-      (async () => {
-        const data = await fetchJsonOnce(
-          `https://api.vxtwitter.com/${encodeURIComponent(post.handle)}/status/${post.id}`,
-          'VXTwitter',
-          signal
-        );
-
-        return parseVxPayload(data, post);
-      })()
-    ];
-
-    try {
-      const fallback = await Promise.any(fallbacks);
-
-      // 找到第一個成功來源後，取消另一個尚未完成的請求。
-      fallbackController.abort();
+    if (fxGrace?.ok) {
+      vxController.abort();
 
       return {
-        ...fallback,
+        ...fxGrace.value,
         elapsedMs: Date.now() - started
       };
-
-    } catch (aggregate) {
-      fallbackController.abort();
-
-      for (const reason of aggregate.errors || []) {
-        errors.push(
-          String(reason?.message || reason)
-        );
-      }
     }
 
-  } else {
-    // 401、403、429、5xx、超時：直接切換不同來源。
-    // 不再重複轟炸已經失敗的 FxTwitter v2。
+    fxController.abort();
+
+    return {
+      ...first.value,
+      elapsedMs: Date.now() - started
+    };
+  }
+
+  // 第一個來源失敗，立即採用另一個來源的結果。
+  const other = first.provider === 'fx'
+    ? await vxPromise
+    : await fxPromise;
+
+  if (other.ok) {
+    if (other.provider === 'fx') {
+      vxController.abort();
+    } else {
+      fxController.abort();
+    }
+
+    return {
+      ...other.value,
+      elapsedMs: Date.now() - started
+    };
+  }
+
+  fxController.abort();
+  vxController.abort();
+
+  const errors = [
+    `${first.provider === 'fx' ? 'FxTwitter' : 'VXTwitter'}: ${String(first.error?.message || first.error)}`,
+    `${other.provider === 'fx' ? 'FxTwitter' : 'VXTwitter'}: ${String(other.error?.message || other.error)}`
+  ];
+
+  // 只有兩個快速來源都失敗，且遇到 404，才嘗試舊版 API。
+  if (
+    Number(first.error?.status) === 404 ||
+    Number(other.error?.status) === 404
+  ) {
     try {
-      const data = await fetchJsonOnce(
-        `https://api.vxtwitter.com/${encodeURIComponent(post.handle)}/status/${post.id}`,
-        'VXTwitter'
+      const data = await fetchJson(
+        `https://api.fxtwitter.com/${encodeURIComponent(post.handle)}/status/${post.id}`,
+        'FxTwitter legacy',
+        null
       );
 
+      const result = parseFx(data);
+
       return {
-        ...parseVxPayload(data, post),
+        ...result,
+        source: 'FxTwitter legacy',
         elapsedMs: Date.now() - started
       };
 
     } catch (error) {
       errors.push(
-        String(error.message || error)
+        `FxTwitter legacy: ${String(error.message || error)}`
       );
     }
   }
@@ -764,11 +699,8 @@ async function handleApi(request) {
 
   try {
     post = parsePostLink(
-      new URL(request.url)
-        .searchParams
-        .get('url')
+      new URL(request.url).searchParams.get('url')
     );
-
   } catch (error) {
     return json({
       ok: false,
@@ -788,18 +720,15 @@ async function handleApi(request) {
 
     return json({
       ok: false,
-
       error:
         '解析來源暫時無法取得帖子。' +
         result.errors.join('；').slice(0, 350),
-
       retryable: true,
       elapsedMs: result.elapsedMs
     }, 503);
   }
 
-  const author =
-    result.status.author || {};
+  const author = result.status.author || {};
 
   return json({
     ok: true,
@@ -812,57 +741,38 @@ async function handleApi(request) {
       text: result.status.text || '',
 
       author: {
-        name:
-          author.name ||
-          author.display_name ||
-          '',
-
-        username:
-          author.screen_name ||
-          author.username ||
-          ''
+        name: author.name || author.display_name || '',
+        username: author.screen_name || author.username || ''
       }
     },
 
     media: result.media
-  });
+  }, 200);
 }
 
 function cleanFilename(value, fallback) {
   return String(value || fallback)
-    .replace(
-      /[\r\n\\/"<>:|?*\x00-\x1f]/g,
-      '_'
-    )
+    .replace(/[\r\n\\/"<>:|?*\x00-\x1f]/g, '_')
     .slice(0, 120) || fallback;
 }
 
 async function handleDownload(request) {
-  if (
-    !['GET', 'HEAD'].includes(request.method)
-  ) {
-    return new Response(
-      'Method not allowed',
-      { status: 405 }
-    );
+  if (!['GET', 'HEAD'].includes(request.method)) {
+    return new Response('Method not allowed', { status: 405 });
   }
 
-  const params =
-    new URL(request.url).searchParams;
+  const params = new URL(request.url).searchParams;
 
   const upstreamUrl = mediaUrl(
     params.get('url')
   );
 
   if (!upstreamUrl) {
-    return new Response(
-      'Media host not allowed',
-      { status: 403 }
-    );
+    return new Response('Media host not allowed', { status: 403 });
   }
 
   const headers = new Headers({
-    'Accept': '*/*',
+    Accept: '*/*',
     'Accept-Encoding': 'identity'
   });
 
@@ -873,26 +783,18 @@ async function handleDownload(request) {
     'if-none-match',
     'if-modified-since'
   ]) {
-    const value =
-      request.headers.get(name);
-
-    if (value) {
-      headers.set(name, value);
-    }
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
   }
 
   let upstream;
 
   try {
-    upstream = await fetch(
-      upstreamUrl.href,
-      {
-        method: request.method,
-        headers,
-        redirect: 'follow'
-      }
-    );
-
+    upstream = await fetch(upstreamUrl.href, {
+      method: request.method,
+      headers,
+      redirect: 'follow'
+    });
   } catch (error) {
     console.error('Media CDN error', error);
 
@@ -917,8 +819,8 @@ async function handleDownload(request) {
   ).toLowerCase();
 
   if (
-    isVideo &&
     contentType &&
+    isVideo &&
     !contentType.startsWith('video/') &&
     !contentType.includes('octet-stream')
   ) {
@@ -929,8 +831,8 @@ async function handleDownload(request) {
   }
 
   if (
-    !isVideo &&
     contentType &&
+    !isVideo &&
     !contentType.startsWith('image/')
   ) {
     return new Response(
@@ -949,21 +851,13 @@ async function handleDownload(request) {
     'etag',
     'last-modified'
   ]) {
-    const value =
-      upstream.headers.get(name);
-
-    if (value) {
-      responseHeaders.set(name, value);
-    }
+    const value = upstream.headers.get(name);
+    if (value) responseHeaders.set(name, value);
   }
-
-  const fallback = isVideo
-    ? 'X-video.mp4'
-    : 'X-photo.jpg';
 
   const filename = cleanFilename(
     params.get('filename'),
-    fallback
+    isVideo ? 'X-video.mp4' : 'X-photo.jpg'
   );
 
   const ascii = filename.replace(
@@ -987,9 +881,7 @@ async function handleDownload(request) {
   );
 
   return new Response(
-    request.method === 'HEAD'
-      ? null
-      : upstream.body,
+    request.method === 'HEAD' ? null : upstream.body,
     {
       status: upstream.status,
       headers: responseHeaders
@@ -999,13 +891,9 @@ async function handleDownload(request) {
 
 export default {
   async fetch(request, env) {
-    const path =
-      new URL(request.url).pathname;
+    const path = new URL(request.url).pathname;
 
-    if (
-      path === '/api' ||
-      path === '/api/'
-    ) {
+    if (path === '/api' || path === '/api/') {
       if (request.method !== 'GET') {
         return json({
           ok: false,
@@ -1015,12 +903,8 @@ export default {
 
       try {
         return await handleApi(request);
-
       } catch (error) {
-        console.error(
-          'API handler error',
-          error
-        );
+        console.error('API handler error', error);
 
         return json({
           ok: false,
@@ -1030,10 +914,7 @@ export default {
       }
     }
 
-    if (
-      path === '/download' ||
-      path === '/download/'
-    ) {
+    if (path === '/download' || path === '/download/') {
       return handleDownload(request);
     }
 
