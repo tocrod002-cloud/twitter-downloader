@@ -6,7 +6,6 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#f4f6f8">
 <title>X 影片下載器</title>
-
 <style>
 :root{--blue:#21a7ed;--gray:#708390;--pink:#e91e60;--bg:#f4f6f8}
 *{box-sizing:border-box}
@@ -19,38 +18,24 @@ h1{text-align:center;color:var(--blue);font-size:clamp(30px,7vw,43px);margin:0 0
 #urlInput:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(33,167,237,.12)}
 button,.download-button{border:0;border-radius:13px;font-family:inherit;font-weight:650;cursor:pointer;-webkit-tap-highlight-color:transparent;touch-action:manipulation}
 .paste,.clear{height:60px;min-width:96px;padding:0 14px;color:#fff;font-size:18px}
-.paste{background:var(--gray)}
-.clear{background:var(--pink)}
+.paste{background:var(--gray)}.clear{background:var(--pink)}
 .primary{display:block;width:100%;height:76px;margin-top:35px;background:var(--blue);color:#fff;font-size:22px;box-shadow:inset 0 -4px rgba(0,0,0,.04)}
 .primary:disabled{opacity:.65;cursor:wait}
 .message{display:none;margin-top:20px;padding:15px;border-radius:12px;font-size:15px;line-height:1.6;overflow-wrap:anywhere}
-.message.info{display:block;color:#52616b;background:#f0f4f7}
-.message.error{display:block;color:#b21947;background:#fff0f3}
-.results{display:none;margin-top:24px}
-.results.show{display:block}
+.message.info{display:block;color:#52616b;background:#f0f4f7}.message.error{display:block;color:#b21947;background:#fff0f3}
+.results{display:none;margin-top:24px}.results.show{display:block}
 .meta{color:#697780;font-size:14px;margin-bottom:15px}
 .media-list{display:grid;gap:14px}
 .media-item{display:grid;grid-template-columns:84px minmax(0,1fr);gap:13px;padding:13px;align-items:center;border:1px solid #e1e5e9;border-radius:15px;background:#fff}
 .thumb-box{width:84px;height:84px;position:relative;overflow:hidden;border-radius:11px;background:linear-gradient(145deg,#e9f4fb,#e5eaf1);display:flex;align-items:center;justify-content:center}
-.thumb-box img{display:none;width:100%;height:100%;object-fit:cover}
-.thumb-box img.ready{display:block}
-.thumb-fallback{color:#718c9d;text-align:center;font-size:11px;line-height:1.4}
-.thumb-fallback .play{font-size:24px;line-height:1.5}
-.media-name{font-size:18px;font-weight:700}
-.media-detail{margin-top:7px;color:#87929b;font-size:13px;line-height:1.5}
+.thumb-box img{display:none;width:100%;height:100%;object-fit:cover}.thumb-box img.ready{display:block}
+.thumb-fallback{color:#718c9d;text-align:center;font-size:11px;line-height:1.4}.thumb-fallback .play{font-size:24px;line-height:1.5}
+.media-name{font-size:18px;font-weight:700}.media-detail{margin-top:7px;color:#87929b;font-size:13px;line-height:1.5}
 .download-button{grid-column:1/-1;display:flex;justify-content:center;align-items:center;width:100%;height:55px;background:var(--blue);color:#fff;font-size:17px;text-decoration:none}
 .note{color:#969ea5;font-size:12px;line-height:1.5;margin-top:16px}
-@media(max-width:600px){
-  .card{padding:34px 18px 30px}
-  h1{margin-bottom:33px}
-  .input-row{grid-template-columns:minmax(0,1fr) 74px 74px;gap:10px}
-  #urlInput{height:57px;padding:0 13px}
-  .paste,.clear{height:57px;min-width:0;padding:0 5px;font-size:17px}
-  .primary{height:72px;margin-top:30px}
-}
+@media(max-width:600px){.card{padding:34px 18px 30px}h1{margin-bottom:33px}.input-row{grid-template-columns:minmax(0,1fr) 74px 74px;gap:10px}#urlInput{height:57px;padding:0 13px}.paste,.clear{height:57px;min-width:0;padding:0 5px;font-size:17px}.primary{height:72px;margin-top:30px}}
 </style>
 </head>
-
 <body>
 <main class="card">
   <h1>X 影片下載器</h1>
@@ -87,7 +72,9 @@ button,.download-button{border:0;border-radius:13px;font-family:inherit;font-wei
     <div id="mediaList" class="media-list"></div>
 
     <div class="note">
-      僅支援公開 X 帖子。請只下載你有權保存或使用的內容。
+      影片優先採用 API 所列出的最高解析度 MP4；
+      備援來源若未提供完整格式清單，會如實標示。
+      圖片請求 X 原尺寸。
     </div>
   </section>
 </main>
@@ -116,6 +103,11 @@ const X_HOSTS = new Set([
 let generation = 0;
 const objectUrls = new Set();
 
+// 只在目前頁面記憶體中保存解析結果，不保存影片檔案。
+const parseCache = new Map();
+const PARSE_CACHE_TTL = 30000;
+const PARSE_CACHE_MAX = 20;
+
 function hideKeyboard() {
   input.blur();
 }
@@ -132,7 +124,6 @@ function clearMessage() {
 
 function clearResults() {
   generation++;
-
   results.classList.remove('show');
   meta.textContent = '';
   mediaList.replaceChildren();
@@ -160,7 +151,6 @@ function parsePost(raw) {
         ? t
         : 'https://' + t
     );
-
   } catch {
     throw Error('請貼上有效的 X 帖子連結');
   }
@@ -186,7 +176,7 @@ function parsePost(raw) {
   };
 }
 
-function mediaUrl(raw, host) {
+function mediaUrl(raw, host = '') {
   try {
     const u = new URL(raw);
 
@@ -195,349 +185,9 @@ function mediaUrl(raw, host) {
       (!host || u.hostname === host) &&
       ['pbs.twimg.com', 'video.twimg.com'].includes(u.hostname)
     ) ? u : null;
-
   } catch {
     return null;
   }
-}
-
-function dimensions(v) {
-  let width = num(v?.width);
-  let height = num(v?.height);
-
-  if (!width || !height) {
-    try {
-      const u = new URL(v?.url || '');
-
-      const m = u.pathname.match(
-        /\/(\d{2,5})x(\d{2,5})(?:\/|$)/i
-      );
-
-      if (m) {
-        width = +m[1];
-        height = +m[2];
-      }
-
-    } catch {}
-  }
-
-  return { width, height };
-}
-
-function bestVideo(item) {
-  const variants = Array.isArray(item?.formats)
-    ? item.formats
-    : [];
-
-  const candidates = new Map();
-
-  for (const v of variants) {
-    const u = mediaUrl(
-      v?.url,
-      'video.twimg.com'
-    );
-
-    if (
-      !u ||
-      !u.pathname.toLowerCase().endsWith('.mp4')
-    ) {
-      continue;
-    }
-
-    const c = String(
-      v.container || ''
-    ).toLowerCase();
-
-    if (c && c !== 'mp4' && c !== 'video/mp4') {
-      continue;
-    }
-
-    const d = dimensions(v);
-
-    candidates.set(v.url, {
-      ...v,
-      width: d.width,
-      height: d.height
-    });
-  }
-
-  const main = mediaUrl(
-    item?.url,
-    'video.twimg.com'
-  );
-
-  if (main?.pathname.toLowerCase().endsWith('.mp4')) {
-    const d = dimensions(item);
-    const prev = candidates.get(item.url);
-
-    if (!prev) {
-      candidates.set(item.url, {
-        ...item,
-        width: d.width,
-        height: d.height
-      });
-    }
-  }
-
-  const list = [...candidates.values()];
-
-  list.sort((a, b) =>
-    (
-      num(b.width) * num(b.height) -
-      num(a.width) * num(a.height)
-    ) ||
-    (
-      num(b.bitrate) - num(a.bitrate)
-    ) ||
-    (
-      num(b.size) - num(a.size)
-    )
-  );
-
-  return list[0] || null;
-}
-
-function originalPhoto(raw) {
-  const u = mediaUrl(raw, 'pbs.twimg.com');
-
-  if (!u) return null;
-
-  u.searchParams.set('name', 'orig');
-
-  return u.href;
-}
-
-function photoExtension(raw, fallback = '') {
-  try {
-    const u = new URL(raw);
-
-    const q = (
-      u.searchParams.get('format') || ''
-    ).toLowerCase();
-
-    const p = u.pathname.match(
-      /\.(jpg|jpeg|png|webp)$/i
-    )?.[1]?.toLowerCase();
-
-    const f = [
-      q,
-      String(fallback).toLowerCase(),
-      p
-    ].find(x =>
-      ['jpg', 'jpeg', 'png', 'webp'].includes(x)
-    ) || 'jpg';
-
-    return f === 'jpeg' ? 'jpg' : f;
-
-  } catch {
-    return 'jpg';
-  }
-}
-
-function extractMedia(status) {
-  const m = status?.media || {};
-
-  const all =
-    Array.isArray(m.all) && m.all.length
-      ? m.all
-      : [
-          ...(Array.isArray(m.photos) ? m.photos : []),
-          ...(Array.isArray(m.videos) ? m.videos : [])
-        ];
-
-  const out = [];
-  const seen = new Set();
-
-  let p = 0;
-  let v = 0;
-
-  for (const item of all) {
-    if (!item || typeof item !== 'object') continue;
-
-    const type = String(
-      item.type || ''
-    ).toLowerCase();
-
-    if (
-      type === 'photo' ||
-      type === 'image' ||
-      type === 'mosaic_photo'
-    ) {
-      const raw = type === 'mosaic_photo'
-        ? item.formats?.jpeg || item.formats?.webp
-        : item.url;
-
-      const url = originalPhoto(raw);
-
-      if (!url || seen.has(url)) continue;
-
-      seen.add(url);
-
-      out.push({
-        type: 'photo',
-        label: `相片 ${++p}`,
-        url,
-        preview: raw || url,
-        width: num(item.width),
-        height: num(item.height),
-        format: photoExtension(url, item.format)
-      });
-
-    } else if (
-      ['video', 'gif', 'animated_gif'].includes(type)
-    ) {
-      const best = bestVideo(item);
-
-      if (!best || seen.has(best.url)) continue;
-
-      seen.add(best.url);
-
-      const d = dimensions(best);
-
-      out.push({
-        type: type === 'video' ? 'video' : 'gif',
-
-        label:
-          `${type === 'video' ? '影片' : 'GIF'} ${++v}`,
-
-        url: best.url,
-
-        preview:
-          item.thumbnail_url ||
-          item.preview_image_url ||
-          item.poster ||
-          '',
-
-        width: d.width || num(item.width),
-        height: d.height || num(item.height),
-        bitrate: num(best.bitrate),
-        format: 'mp4'
-      });
-    }
-  }
-
-  return out;
-}
-
-/*
- * 直接解析逾時縮短為 4.5 秒。
- * JSON 體積很小，正常情況不需要等 12 秒。
- */
-async function fetchTimeout(
-  url,
-  options = {},
-  ms = 4500
-) {
-  const c = new AbortController();
-
-  const t = setTimeout(
-    () => c.abort(),
-    ms
-  );
-
-  try {
-    return await fetch(url, {
-      ...options,
-      signal: c.signal
-    });
-
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-async function directParse(post) {
-  const r = await fetchTimeout(
-    'https://api.fxtwitter.com/2/status/' +
-      encodeURIComponent(post.id),
-
-    {
-      mode: 'cors',
-      credentials: 'omit',
-      cache: 'no-store'
-    },
-
-    4500
-  );
-
-  if (!r.ok) {
-    throw Error('FxTwitter HTTP ' + r.status);
-  }
-
-  const data = await r.json();
-
-  if (
-    Number(data.code) !== 200 ||
-    !data.status ||
-    data.status.type === 'tombstone'
-  ) {
-    throw Error(
-      data.message || '帖子不可公開讀取'
-    );
-  }
-
-  const media = extractMedia(data.status);
-
-  if (!media.length) {
-    throw Error('沒有可下載媒體');
-  }
-
-  const a = data.status.author || {};
-
-  return {
-    ok: true,
-    source: 'Safari 直接解析',
-
-    post: {
-      author: {
-        username:
-          a.screen_name ||
-          a.username ||
-          '',
-
-        name:
-          a.name || ''
-      }
-    },
-
-    media
-  };
-}
-
-/*
- * Worker 現在最多等待 10.5 秒。
- * 新版 Worker 本身最多只等待兩個上游時間窗口。
- */
-async function workerParse(post) {
-  const r = await fetchTimeout(
-    '/api?url=' + encodeURIComponent(post.url),
-
-    {
-      cache: 'no-store',
-      headers: {
-        Accept: 'application/json'
-      }
-    },
-
-    10500
-  );
-
-  const d = await r.json();
-
-  if (!r.ok || !d.ok) {
-    throw Error(
-      d.error || 'Cloudflare HTTP ' + r.status
-    );
-  }
-
-  if (
-    !Array.isArray(d.media) ||
-    !d.media.length
-  ) {
-    throw Error('找不到可下載媒體');
-  }
-
-  return d;
 }
 
 function downloadUrl(raw, filename) {
@@ -552,39 +202,151 @@ function downloadUrl(raw, filename) {
     }).toString();
 }
 
-function detail(item) {
-  const res = item.width && item.height
-    ? `${item.width} × ${item.height}`
-    : '最高可用版本';
+// 逾時同時涵蓋 fetch 和完整 JSON body。
+async function fetchJsonWithTimeout(url, ms = 6500) {
+  const controller = new AbortController();
 
-  if (item.type === 'photo') {
-    return res + ' · ' +
-      String(item.format || 'JPG').toUpperCase();
+  const timer = setTimeout(
+    () => controller.abort(),
+    ms
+  );
+
+  try {
+    const response = await fetch(url, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: {
+        Accept: 'application/json'
+      },
+      signal: controller.signal
+    });
+
+    const text = await response.text();
+
+    let data;
+
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      throw Error(
+        '伺服器返回非 JSON 回應（HTTP ' +
+        response.status + '）'
+      );
+    }
+
+    if (!response.ok || !data?.ok) {
+      throw Error(
+        data?.error ||
+        ('Cloudflare HTTP ' + response.status)
+      );
+    }
+
+    return {
+      data,
+      cacheHit:
+        response.headers.get('X-Parse-Cache') === 'HIT'
+    };
+
+  } catch (e) {
+    if (controller.signal.aborted) {
+      throw Error('解析逾時，請稍後重試');
+    }
+
+    throw e;
+
+  } finally {
+    clearTimeout(timer);
   }
-
-  return res +
-    (
-      num(item.bitrate)
-        ? ` · ${(num(item.bitrate) / 1e6).toFixed(2)} Mbps`
-        : ''
-    ) + ' · MP4';
 }
 
-/*
- * 封面仍然背景載入，不會阻塞解析結果及下載按鈕。
- */
+async function workerParse(post) {
+  const cached = parseCache.get(post.id);
+
+  if (
+    cached &&
+    Date.now() - cached.savedAt < PARSE_CACHE_TTL
+  ) {
+    return {
+      ...cached.data,
+      elapsedMs: 0,
+      cacheHit: true
+    };
+  }
+
+  if (cached) {
+    parseCache.delete(post.id);
+  }
+
+  const endpoint =
+    '/api?url=' + encodeURIComponent(post.url);
+
+  const result = await fetchJsonWithTimeout(
+    endpoint,
+    6500
+  );
+
+  if (
+    !Array.isArray(result.data.media) ||
+    !result.data.media.length
+  ) {
+    throw Error('找不到可下載媒體');
+  }
+
+  parseCache.set(post.id, {
+    savedAt: Date.now(),
+    data: result.data
+  });
+
+  while (parseCache.size > PARSE_CACHE_MAX) {
+    parseCache.delete(
+      parseCache.keys().next().value
+    );
+  }
+
+  return {
+    ...result.data,
+    cacheHit: false
+  };
+}
+
+function detail(item) {
+  if (item.type === 'photo') {
+    return (
+      '原尺寸請求 · ' +
+      String(item.format || 'JPG').toUpperCase()
+    );
+  }
+
+  const resolution =
+    item.width && item.height
+      ? `${item.width} × ${item.height}`
+      : '解析度未知';
+
+  const bitrate = num(item.bitrate)
+    ? ` · ${(num(item.bitrate) / 1e6).toFixed(2)} Mbps`
+    : '';
+
+  const quality =
+    item.quality === 'listed'
+      ? '· 已比較 API 列出的 MP4 版本'
+      : '· 此來源未提供完整畫質清單';
+
+  return `${resolution}${bitrate} · MP4 ${quality}`;
+}
+
 function loadPreview(box, img, item, version) {
-  const raw = item.preview ||
+  const raw =
+    item.preview ||
     (item.type === 'photo' ? item.url : '');
 
   const u = mediaUrl(raw, 'pbs.twimg.com');
 
   if (!u) return;
 
+  const urls = [u.href];
+
   const small = new URL(u.href);
   small.searchParams.set('name', 'small');
-
-  const urls = [u.href];
 
   if (small.href !== u.href) {
     urls.push(small.href);
@@ -593,12 +355,12 @@ function loadPreview(box, img, item, version) {
   const placeholder =
     box.querySelector('.thumb-fallback');
 
-  let attempt = 0;
+  let index = 0;
 
-  const tryNext = () => {
+  const tryDirect = () => {
     if (version !== generation) return;
 
-    if (attempt < urls.length) {
+    if (index < urls.length) {
       img.onload = () => {
         if (version !== generation) return;
 
@@ -606,14 +368,12 @@ function loadPreview(box, img, item, version) {
         placeholder.hidden = true;
       };
 
-      img.onerror = tryNext;
+      img.onerror = tryDirect;
+      img.src = urls[index++];
 
-      img.src = urls[attempt++];
-
-      return;
+    } else {
+      proxyPreview();
     }
-
-    proxyPreview();
   };
 
   const proxyPreview = async () => {
@@ -624,15 +384,14 @@ function loadPreview(box, img, item, version) {
           'preview.jpg'
         );
 
-        const r = await fetchTimeout(
+        const response = await fetch(
           href,
-          { cache: 'no-store' },
-          3500
+          { cache: 'no-store' }
         );
 
-        if (!r.ok) continue;
+        if (!response.ok) continue;
 
-        const blob = await r.blob();
+        const blob = await response.blob();
 
         if (
           !blob.size ||
@@ -641,32 +400,30 @@ function loadPreview(box, img, item, version) {
           continue;
         }
 
-        const objectUrl =
+        const objectURL =
           URL.createObjectURL(blob);
 
-        const probe = new Image();
-
         const ok = await new Promise(resolve => {
+          const probe = new Image();
+
           probe.onload = () => resolve(true);
           probe.onerror = () => resolve(false);
-          probe.src = objectUrl;
+          probe.src = objectURL;
         });
 
         if (!ok) {
-          URL.revokeObjectURL(objectUrl);
+          URL.revokeObjectURL(objectURL);
           continue;
         }
 
         if (version !== generation) {
-          URL.revokeObjectURL(objectUrl);
+          URL.revokeObjectURL(objectURL);
           return;
         }
 
-        objectUrls.add(objectUrl);
-
-        img.src = objectUrl;
+        objectUrls.add(objectURL);
+        img.src = objectURL;
         img.classList.add('ready');
-
         placeholder.hidden = true;
 
         return;
@@ -681,7 +438,7 @@ function loadPreview(box, img, item, version) {
     }
   };
 
-  tryNext();
+  tryDirect();
 }
 
 function render(data) {
@@ -702,7 +459,7 @@ function render(data) {
     const photo = item.type === 'photo';
 
     const ext = photo
-      ? photoExtension(item.url, item.format)
+      ? (item.format || 'jpg')
       : 'mp4';
 
     const href = downloadUrl(
@@ -718,9 +475,7 @@ function render(data) {
     const box = document.createElement('div');
     box.className = 'thumb-box';
 
-    const placeholder =
-      document.createElement('div');
-
+    const placeholder = document.createElement('div');
     placeholder.className = 'thumb-fallback';
 
     placeholder.innerHTML =
@@ -728,7 +483,6 @@ function render(data) {
       '<span>載入封面中</span>';
 
     const img = document.createElement('img');
-
     img.alt = '';
 
     box.append(placeholder, img);
@@ -736,31 +490,27 @@ function render(data) {
     const info = document.createElement('div');
 
     const title = document.createElement('div');
-
     title.className = 'media-name';
     title.textContent =
       item.label || `媒體 ${index + 1}`;
 
     const sub = document.createElement('div');
-
     sub.className = 'media-detail';
     sub.textContent = detail(item);
 
     info.append(title, sub);
 
-    const a = document.createElement('a');
+    const link = document.createElement('a');
+    link.className = 'download-button';
+    link.href = href;
+    link.download = '';
+    link.rel = 'nofollow';
 
-    a.className = 'download-button';
-    a.href = href;
-    a.download = '';
-    a.rel = 'nofollow';
-
-    a.textContent = photo
+    link.textContent = photo
       ? '下載原圖'
       : '下載影片';
 
-    row.append(box, info, a);
-
+    row.append(box, info, link);
     mediaList.append(row);
 
     if (
@@ -790,10 +540,7 @@ async function getMedia() {
   const raw = input.value.trim();
 
   if (!raw) {
-    showMessage(
-      '請先貼上 X 帖子連結',
-      'error'
-    );
+    showMessage('請先貼上 X 帖子連結', 'error');
     return;
   }
 
@@ -810,50 +557,40 @@ async function getMedia() {
   }
 
   fetchBtn.disabled = true;
-  fetchBtn.textContent = '正在直接解析...';
+  fetchBtn.textContent = '正在並行解析...';
 
   const started = performance.now();
 
   try {
-    let data;
-    let directError;
-
-    // 第一選擇：Safari 直接連接 FxTwitter。
-    try {
-      data = await directParse(post);
-
-    } catch (e) {
-      directError = e;
-    }
-
-    // 只有直接解析失敗，才轉向 Cloudflare。
-    if (!data) {
-      fetchBtn.textContent =
-        '正在快速切換備援...';
-
-      try {
-        data = await workerParse(post);
-
-      } catch (e) {
-        throw Error(
-          'Safari：' +
-          (directError?.message || '直接解析失敗') +
-          '；Cloudflare：' +
-          e.message
-        );
-      }
-    }
+    // 只請求自己的 Worker；兩個上游解析來源在 Worker 內並行競速。
+    const data = await workerParse(post);
 
     render(data);
 
-    const seconds = (
-      (performance.now() - started) / 1000
-    ).toFixed(1);
+    const clientMs = Math.round(
+      performance.now() - started
+    );
+
+    const serverMs = Number(data.elapsedMs) || 0;
+    const source = data.source || '解析成功';
+    const cache = data.cacheHit ? ' · 快取命中' : '';
+
+    const partial = data.media.some(
+      x =>
+        x.type !== 'photo' &&
+        x.quality !== 'listed'
+    );
 
     showMessage(
       `成功找到 ${data.media.length} 個媒體 · ` +
-      `解析耗時 ${seconds} 秒 · ` +
-      `${data.source || '備援解析'}`,
+      `總耗時 ${(clientMs / 1000).toFixed(2)} 秒 · ` +
+      `上游解析 ${(serverMs / 1000).toFixed(2)} 秒 · ` +
+      `${source}${cache}` +
+      (
+        partial
+          ? '。部分影片來源沒有提供完整畫質清單，無法獨立確認最高版本。'
+          : ''
+      ),
       'info'
     );
 
@@ -901,10 +638,7 @@ clearBtn.addEventListener('click', () => {
   clearResults();
 });
 
-fetchBtn.addEventListener(
-  'click',
-  getMedia
-);
+fetchBtn.addEventListener('click', getMedia);
 
 input.addEventListener('keydown', e => {
   if (e.key === 'Enter') {
