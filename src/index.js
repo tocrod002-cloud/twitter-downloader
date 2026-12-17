@@ -7,10 +7,16 @@ const X_HOSTS = new Set([
 const MEDIA_HOSTS = new Set(['video.twimg.com', 'pbs.twimg.com']);
 
 const APP_USER_AGENT =
-  'XMediaDownloader/1.2 (+https://github.com/tocrod002-cloud/twitter-downloader)';
+  'XMediaDownloader/1.3 (+https://github.com/tocrod002-cloud/twitter-downloader)';
 
+// 每個上游來源最多等待 3.2 秒。
 const UPSTREAM_TIMEOUT_MS = 3200;
+
+// VX 先成功時，保留 700ms 給 Fx 回傳較完整的 MP4 畫質清單。
 const QUALITY_GRACE_MS = 700;
+
+// 備援成功後，給主要來源一點點優先機會。
+const FALLBACK_GRACE_MS = 200;
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -54,9 +60,7 @@ function parsePostLink(raw) {
     !['https:', 'http:'].includes(url.protocol) ||
     !X_HOSTS.has(url.hostname.toLowerCase())
   ) {
-    throw new Error(
-      '只支援 x.com 或 twitter.com 帖子連結'
-    );
+    throw new Error('只支援 x.com 或 twitter.com 帖子連結');
   }
 
   const match = url.pathname.match(
@@ -64,9 +68,7 @@ function parsePostLink(raw) {
   );
 
   if (!match) {
-    throw new Error(
-      '找不到帖子 ID，請複製完整帖子連結'
-    );
+    throw new Error('找不到帖子 ID，請複製完整帖子連結');
   }
 
   return {
@@ -414,10 +416,9 @@ function fromVx(data) {
   return out;
 }
 
-// 單次請求逾時涵蓋 fetch 和完整 JSON body。
+// timeout 包含 fetch 與完整 response body。
 async function fetchJson(url, sourceName, parentSignal) {
   const c = new AbortController();
-
   const onAbort = () => c.abort();
 
   if (parentSignal) {
@@ -465,7 +466,11 @@ async function fetchJson(url, sourceName, parentSignal) {
 
     const status = !response.ok
       ? response.status
-      : (apiCode && apiCode !== 200 ? apiCode : response.status);
+      : (
+          apiCode && apiCode !== 200
+            ? apiCode
+            : response.status
+        );
 
     if (
       !response.ok ||
@@ -499,7 +504,10 @@ async function fetchJson(url, sourceName, parentSignal) {
     return data;
 
   } catch (error) {
-    if (c.signal.aborted && error.name === 'AbortError') {
+    if (
+      c.signal.aborted &&
+      error.name === 'AbortError'
+    ) {
       const e = new Error(`${sourceName} 超時或已取消`);
       e.status = 408;
       throw e;
@@ -569,128 +577,203 @@ function settle(provider, promise) {
   );
 }
 
-// 同時請求兩個解析來源，不再依序等待。
-async function resolvePost(post) {
+function timedProvider(provider, task, timings) {
   const started = Date.now();
 
-  const fxController = new AbortController();
-  const vxController = new AbortController();
+  return settle(
+    provider,
+    Promise.resolve().then(task).finally(() => {
+      timings[provider] = Date.now() - started;
+    })
+  );
+}
 
-  const fxPromise = settle('fx', (async () => {
+// 主要來源並行；遇到可切換的錯誤時提早啟動舊版備援。
+async function resolvePost(post) {
+  const started = Date.now();
+  const timings = {};
+  const errors = [];
+
+  const controllers = {
+    fx: new AbortController(),
+    vx: new AbortController(),
+    legacy: new AbortController()
+  };
+
+  const fxPromise = timedProvider('fx', async () => {
     const data = await fetchJson(
       `https://api.fxtwitter.com/2/status/${post.id}`,
       'FxTwitter v2',
-      fxController.signal
+      controllers.fx.signal
     );
 
     return parseFx(data);
-  })());
+  }, timings);
 
-  const vxPromise = settle('vx', (async () => {
+  const vxPromise = timedProvider('vx', async () => {
     const data = await fetchJson(
       `https://api.vxtwitter.com/${encodeURIComponent(post.handle)}/status/${post.id}`,
       'VXTwitter',
-      vxController.signal
+      controllers.vx.signal
     );
 
     return parseVx(data, post);
-  })());
+  }, timings);
 
-  const first = await Promise.race([
-    fxPromise,
-    vxPromise
+  let legacyPromise = null;
+
+  const pending = new Map([
+    ['fx', fxPromise],
+    ['vx', vxPromise]
   ]);
 
-  // 完整格式清單先回來，立即採用 FxTwitter。
-  if (first.ok && first.provider === 'fx') {
-    vxController.abort();
+  const startLegacy = () => {
+    if (legacyPromise) return legacyPromise;
 
-    return {
-      ...first.value,
-      elapsedMs: Date.now() - started
-    };
-  }
-
-  // VX 先返回時，短暫等候完整 MP4 清單。
-  if (first.ok && first.provider === 'vx') {
-    const fxGrace = await Promise.race([
-      fxPromise,
-      sleep(QUALITY_GRACE_MS).then(() => null)
-    ]);
-
-    if (fxGrace?.ok) {
-      vxController.abort();
-
-      return {
-        ...fxGrace.value,
-        elapsedMs: Date.now() - started
-      };
-    }
-
-    fxController.abort();
-
-    return {
-      ...first.value,
-      elapsedMs: Date.now() - started
-    };
-  }
-
-  // 第一個來源失敗，立即採用另一個來源的結果。
-  const other = first.provider === 'fx'
-    ? await vxPromise
-    : await fxPromise;
-
-  if (other.ok) {
-    if (other.provider === 'fx') {
-      vxController.abort();
-    } else {
-      fxController.abort();
-    }
-
-    return {
-      ...other.value,
-      elapsedMs: Date.now() - started
-    };
-  }
-
-  fxController.abort();
-  vxController.abort();
-
-  const errors = [
-    `${first.provider === 'fx' ? 'FxTwitter' : 'VXTwitter'}: ${String(first.error?.message || first.error)}`,
-    `${other.provider === 'fx' ? 'FxTwitter' : 'VXTwitter'}: ${String(other.error?.message || other.error)}`
-  ];
-
-  // 只有兩個快速來源都失敗，且遇到 404，才嘗試舊版 API。
-  if (
-    Number(first.error?.status) === 404 ||
-    Number(other.error?.status) === 404
-  ) {
-    try {
+    legacyPromise = timedProvider('legacy', async () => {
       const data = await fetchJson(
         `https://api.fxtwitter.com/${encodeURIComponent(post.handle)}/status/${post.id}`,
         'FxTwitter legacy',
-        null
+        controllers.legacy.signal
       );
 
-      const result = parseFx(data);
+      const parsed = parseFx(data);
 
       return {
-        ...result,
-        source: 'FxTwitter legacy',
-        elapsedMs: Date.now() - started
+        ...parsed,
+        source: 'FxTwitter legacy'
       };
+    }, timings);
 
-    } catch (error) {
-      errors.push(
-        `FxTwitter legacy: ${String(error.message || error)}`
-      );
+    pending.set('legacy', legacyPromise);
+
+    return legacyPromise;
+  };
+
+  const abortOthers = keep => {
+    for (const [name, controller] of Object.entries(controllers)) {
+      if (name !== keep) controller.abort();
     }
+  };
+
+  const recordError = result => {
+    const names = {
+      fx: 'FxTwitter v2',
+      vx: 'VXTwitter',
+      legacy: 'FxTwitter legacy'
+    };
+
+    errors.push(
+      `${names[result.provider]}: ${
+        String(result.error?.message || result.error)
+      }`
+    );
+  };
+
+  const success = result => ({
+    ...result.value,
+    elapsedMs: Date.now() - started,
+    providerTimings: { ...timings }
+  });
+
+  while (pending.size) {
+    const result = await Promise.race(
+      [...pending.values()]
+    );
+
+    pending.delete(result.provider);
+
+    if (!result.ok) {
+      recordError(result);
+
+      const status =
+        Number(result.error?.status) || 0;
+
+      if (
+        !legacyPromise &&
+        [0, 401, 403, 404].includes(status)
+      ) {
+        startLegacy();
+      }
+
+      continue;
+    }
+
+    if (result.provider === 'fx') {
+      abortOthers('fx');
+      return success(result);
+    }
+
+    if (result.provider === 'vx') {
+      if (pending.has('fx')) {
+        const fxGrace = await Promise.race([
+          fxPromise,
+          sleep(QUALITY_GRACE_MS).then(() => null)
+        ]);
+
+        if (fxGrace?.ok) {
+          abortOthers('fx');
+          return success(fxGrace);
+        }
+
+        if (fxGrace && !fxGrace.ok) {
+          pending.delete('fx');
+          recordError(fxGrace);
+        }
+      }
+
+      abortOthers('vx');
+      return success(result);
+    }
+
+    if (result.provider === 'legacy') {
+      if (pending.has('fx')) {
+        const fxCandidate = await Promise.race([
+          fxPromise,
+          sleep(QUALITY_GRACE_MS).then(() => null)
+        ]);
+
+        if (fxCandidate?.ok) {
+          abortOthers('fx');
+          return success(fxCandidate);
+        }
+
+        if (fxCandidate && !fxCandidate.ok) {
+          pending.delete('fx');
+          recordError(fxCandidate);
+        }
+      }
+
+      if (pending.has('vx')) {
+        const vxCandidate = await Promise.race([
+          vxPromise,
+          sleep(FALLBACK_GRACE_MS).then(() => null)
+        ]);
+
+        if (vxCandidate?.ok) {
+          abortOthers('vx');
+          return success(vxCandidate);
+        }
+
+        if (vxCandidate && !vxCandidate.ok) {
+          pending.delete('vx');
+          recordError(vxCandidate);
+        }
+      }
+
+      abortOthers('legacy');
+      return success(result);
+    }
+  }
+
+  for (const controller of Object.values(controllers)) {
+    controller.abort();
   }
 
   return {
     errors,
-    elapsedMs: Date.now() - started
+    elapsedMs: Date.now() - started,
+    providerTimings: { ...timings }
   };
 }
 
@@ -715,7 +798,8 @@ async function handleApi(request) {
     console.error(
       'X parsing failed',
       post.id,
-      result.errors
+      result.errors,
+      result.providerTimings
     );
 
     return json({
@@ -724,7 +808,8 @@ async function handleApi(request) {
         '解析來源暫時無法取得帖子。' +
         result.errors.join('；').slice(0, 350),
       retryable: true,
-      elapsedMs: result.elapsedMs
+      elapsedMs: result.elapsedMs,
+      providerTimings: result.providerTimings
     }, 503);
   }
 
@@ -734,6 +819,7 @@ async function handleApi(request) {
     ok: true,
     source: result.source,
     elapsedMs: result.elapsedMs,
+    providerTimings: result.providerTimings,
 
     post: {
       id: result.status.id || post.id,
@@ -758,17 +844,24 @@ function cleanFilename(value, fallback) {
 
 async function handleDownload(request) {
   if (!['GET', 'HEAD'].includes(request.method)) {
-    return new Response('Method not allowed', { status: 405 });
+    return new Response(
+      'Method not allowed',
+      { status: 405 }
+    );
   }
 
-  const params = new URL(request.url).searchParams;
+  const params =
+    new URL(request.url).searchParams;
 
   const upstreamUrl = mediaUrl(
     params.get('url')
   );
 
   if (!upstreamUrl) {
-    return new Response('Media host not allowed', { status: 403 });
+    return new Response(
+      'Media host not allowed',
+      { status: 403 }
+    );
   }
 
   const headers = new Headers({
@@ -776,7 +869,7 @@ async function handleDownload(request) {
     'Accept-Encoding': 'identity'
   });
 
-  // 保留 Safari Range 及續傳請求。
+  // 保留 Safari Range、續傳及條件式請求。
   for (const name of [
     'range',
     'if-range',
@@ -795,6 +888,7 @@ async function handleDownload(request) {
       headers,
       redirect: 'follow'
     });
+
   } catch (error) {
     console.error('Media CDN error', error);
 
@@ -852,7 +946,10 @@ async function handleDownload(request) {
     'last-modified'
   ]) {
     const value = upstream.headers.get(name);
-    if (value) responseHeaders.set(name, value);
+
+    if (value) {
+      responseHeaders.set(name, value);
+    }
   }
 
   const filename = cleanFilename(
